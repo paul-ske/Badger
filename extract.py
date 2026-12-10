@@ -6,9 +6,9 @@ import easyocr
 TILE, OVERLAP = 1400, 250   # photo is processed in overlapping tiles for small text
 MIN_H = 16                  # ignore tiny text like "See Emergency Contact Details"
 MIN_CONF = 0.3
+PAD = 12                    # padding around each badge box, in pixels
 SKIP = {"SCAN", "HERE", "YOUR NAME", "CARD", "YOUR", "NAME"}
 
-# Loaded once when the module is imported, not on every upload
 reader = easyocr.Reader(["en"], gpu=False)
 
 
@@ -33,10 +33,8 @@ def _usable(d):
 
 
 def extract_badges(image_path, debug_path=None):
-    """Return a list of (text, x, y) tuples, one per badge, in reading order.
-
-    If debug_path is given, also save a half-size image with the detected
-    text boxes drawn on it.
+    """Return a list of dicts: {"text", "x", "y", "box": [x1, y1, x2, y2]},
+    one per badge, in reading order. Coordinates are in original image pixels.
     """
     img = cv2.imread(image_path)
     if img is None:
@@ -95,25 +93,36 @@ def extract_badges(image_path, debug_path=None):
             dist = np.hypot(dx, dy)
             if dist < best_dist:
                 best, best_dist = j, dist
+
+        group = [a]
         if best is not None:
             used.add(best)
-            b = kept[best]
-            badges.append((a["cy"], a["cx"], f'{a["text"]} {b["text"]}'))
-        else:
-            badges.append((a["cy"], a["cx"], a["text"]))
+            group.append(kept[best])
+
+        x1 = max(0, int(min(p["bb"][0] for p in group)) - PAD)
+        y1 = max(0, int(min(p["bb"][1] for p in group)) - PAD)
+        x2 = min(W - 1, int(max(p["bb"][2] for p in group)) + PAD)
+        y2 = min(H - 1, int(max(p["bb"][3] for p in group)) + PAD)
+        badges.append({
+            "text": " ".join(p["text"] for p in group),
+            "x": (x1 + x2) // 2,
+            "y": (y1 + y2) // 2,
+            "box": [x1, y1, x2, y2],
+        })
 
     # 5. Sort roughly top-to-bottom, left-to-right
-    badges.sort(key=lambda r: (int(r[0]) // 100, r[1]))
+    badges.sort(key=lambda r: (r["y"] // 100, r["x"]))
 
     # 6. Optional debug overlay
     if debug_path:
         dbg = img.copy()
-        for d in kept:
-            x1, y1, x2, y2 = map(int, d["bb"])
+        for b in badges:
+            x1, y1, x2, y2 = b["box"]
             cv2.rectangle(dbg, (x1, y1), (x2, y2), (0, 200, 0), 3)
         cv2.imwrite(debug_path, cv2.resize(dbg, None, fx=0.5, fy=0.5))
 
-    return [(text, int(cx), int(cy)) for cy, cx, text in badges]
+    return badges
+
 
 if __name__ == "__main__":
     # Standalone use: python extract.py badges.jpg
@@ -122,8 +131,6 @@ if __name__ == "__main__":
     from datetime import datetime
 
     src = sys.argv[1] if len(sys.argv) > 1 else "badges.jpg"
-
-    # One timestamp shared by both outputs so the pair is easy to match up
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
     csv_path = f"badges_{stamp}.csv"
     debug_path = f"debug_text_{stamp}.png"
@@ -131,8 +138,9 @@ if __name__ == "__main__":
     rows = extract_badges(src, debug_path=debug_path)
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["text", "x", "y"])
-        w.writerows(rows)
+        w.writerow(["text", "x", "y", "x1", "y1", "x2", "y2"])
+        for r in rows:
+            w.writerow([r["text"], r["x"], r["y"], *r["box"]])
 
     print("badges written:", len(rows))
     print("csv:  ", csv_path)
